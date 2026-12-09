@@ -66,6 +66,188 @@ The titlebar shows the laptop model (click it for device and BIOS details) and h
 | **Refresh Rate** | `xrandr` |
 
 
+## Architecture and flows
+
+The diagrams follow `LenovoWorkspaceToolkit.Lib`, `.Lib.Automation`, `.Lib.Macro`, `.CLI` and the view models in `.Avalonia`.
+
+### Architecture
+
+```mermaid
+flowchart TD
+    GUI["LenovoWorkspaceToolkit.Avalonia: pages, windows, view models"] --> HW
+    CLI["LenovoWorkspaceToolkit.CLI: lwt"] --> F["HardwareServiceFactory"]
+    GUI --> F
+    F --> HW["ILegionHardwareService, LinuxLegionHardwareService"]
+    GUI --> RGB["RgbKeyboardService"]
+    GUI --> DG["DiscreteGpuService"]
+    GUI --> DA["DisplayAudioFeatureService"]
+    GUI --> Auto["AutomationEngine"]
+    GUI --> Mac["MacroEngine"]
+    Auto --> HW
+    Auto --> Set[("settings.json, AutomationRules")]
+    HW --> Sys["sysfs: platform_profile, legion_laptop, ideapad_acpi, power_supply, hwmon, leds, RAPL"]
+    RGB --> Hid["/dev/hidraw, HIDIOCSFEATURE"]
+    DG --> Pci["PCI power/runtime_status, power/control, /proc/*/fd"]
+    DA --> Tools["xrandr, wlr-randr, xset, pactl, amixer"]
+    Mac --> Xdo["xdotool key"]
+    GUI --> Log[("workspace.log")]
+```
+
+The factory returns the Linux service on every platform. On other systems the paths do not exist, so reads fall back to stored values and writes do nothing.
+
+### Dashboard refresh
+
+```mermaid
+sequenceDiagram
+    participant T as DispatcherTimer, 2 s
+    participant V as Dashboard view model
+    participant H as LinuxLegionHardwareService
+    participant K as Kernel files
+    loop every 2 seconds
+        T->>V: tick
+        V->>H: GetSensorsAsync
+        H->>K: hwmon temps and fans, RAPL energy, /proc stat, disk temps
+        K-->>H: raw values
+        H-->>V: SensorSnapshot
+        V->>H: GetBatteryInformationAsync
+        H->>K: power_supply BAT and ADP
+        K-->>H: charge, state, capacity
+        H-->>V: BatteryInformation
+        V-->>V: update the four cards
+    end
+```
+
+### Changing a setting, with the privilege fallback
+
+```mermaid
+flowchart TD
+    A["User picks a power mode, battery mode, fan tier or toggle"] --> B["Service resolves the sysfs path for the feature"]
+    B --> C{"Path exists?"}
+    C -->|no| D["Keep the value in memory only"]
+    C -->|yes| E["File.WriteAllText"]
+    E -->|ok| F["Log the write and the value read back"]
+    E -->|UnauthorizedAccessException| G["pkexec tee path, value on stdin, 3 s wait"]
+    G -->|exit 0| F
+    G -->|failed| H["Log the error, return false, the UI or CLI reports failure"]
+```
+
+### Power mode mapping
+
+```mermaid
+flowchart LR
+    Q["Quiet"] --> Q1["quiet, else low-power"]
+    B["Balance"] --> B1["balanced"]
+    P["Performance"] --> P1["performance"]
+    X["Extreme"] --> X1["balanced-performance if offered, else performance"]
+    C["Custom"] --> C1["custom if offered, else performance"]
+    Q1 & B1 & P1 & X1 & C1 --> W["Write to platform-profile, after reading its choices file"]
+```
+
+### Automation rules
+
+```mermaid
+flowchart TD
+    Start["PeriodicTimer every 3 s"] --> En{"IsEnabled?"}
+    En -->|no| Start
+    En -->|yes| Bat["Read battery information"]
+    Bat --> AC{"AC state changed since last tick?"}
+    AC -->|yes| T1["Trigger: AC Connected or AC Disconnected"]
+    AC -->|no| LB
+    T1 --> LB{"Was above 20 percent, now 20 or below, on battery?"}
+    LB -->|yes| T2["Trigger: Low Battery"]
+    LB -->|no| Save["Remember AC state and percentage"]
+    T2 --> Save
+    Save --> Start
+    T1 --> Ev
+    T2 --> Ev
+    subgraph Ev["EvaluateTriggerAsync"]
+        R1["For each enabled rule in list order"] --> R2{"Rule trigger contains the trigger name?"}
+        R2 -->|yes| R3["Run the action: performance, quiet, balance, conservation or rapid"]
+        R2 -->|no| R1
+    end
+    Ev --> Ev2["Log it and raise RuleExecuted for a notification"]
+```
+
+Every matching rule runs, in order, so a later rule can overwrite an earlier one.
+
+### Keyboard RGB
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant P as Keyboard page
+    participant S as RgbKeyboardService
+    participant D as /dev/hidraw devices
+    U->>P: pick effect, brightness, speed and four zone colours
+    P->>S: ApplyFourZoneRgb
+    S->>S: BuildFourZonePacket, 33 bytes
+    S->>D: find hidraw nodes with vendor 048D
+    alt none found
+        S-->>P: false, warning logged
+    else
+        loop each device
+            S->>D: ioctl HIDIOCSFEATURE
+        end
+        S-->>P: true if any device accepted it
+    end
+```
+
+### Discrete GPU management
+
+```mermaid
+flowchart TD
+    W["Window timer, every 2 s"] --> D["Find the NVIDIA PCI device, vendor 0x10de"]
+    D --> R["Read power/runtime_status"]
+    D --> L["Scan /proc/*/fd for open /dev/nvidia*"]
+    L --> Ls["List of processes: pid, name, command line"]
+    Ls --> K["Force kill a chosen process"]
+    S["Keep dGPU awake switch"] --> C["Write on to power/control, auto when off"]
+```
+
+### Macros
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Recording: StartRecording(numpad key)
+    Recording --> Recording: RecordKey adds a key name
+    Recording --> Idle: StopRecording
+    Idle --> Playing: PlayAsync(numpad key), only if enabled and a sequence exists
+    Playing --> Idle: every key sent with xdotool key, 35 ms between keys unless delays are ignored
+```
+
+### Command line
+
+```mermaid
+flowchart TD
+    A["lwt args"] --> B{"First word"}
+    B -->|info| I["Vendor, model, BIOS, OS, sysfs base path"]
+    B -->|sensors| S["CPU, GPU, fans, disks"]
+    B -->|"power get or set"| P["Read or write the platform profile"]
+    B -->|"battery get or set"| Bt["Read or write conservation and rapid charge"]
+    B -->|fan| F["auto, 1 to 4 or max, mapped to a PWM value"]
+    P --> X{"Write succeeded?"}
+    Bt --> X
+    F --> X
+    X -->|no| E["Prints a root permission message, exit code 1"]
+    X -->|yes| O["Exit code 0"]
+```
+
+### User flows
+
+```mermaid
+flowchart LR
+    subgraph U1["Change power mode"]
+        a1["Open the Dashboard"] --> a2["Choose Quiet, Balance, Performance, Extreme or Custom"] --> a3["Custom: set limits and drag fan curve points"] --> a4["Cards reflect the new profile on the next refresh"]
+    end
+    subgraph U2["Save battery life"]
+        b1["Open Battery"] --> b2["Choose Conservation"] --> b3["Optional: add an Actions rule for AC Disconnected"]
+    end
+    subgraph U3["Light the keyboard"]
+        c1["Open Keyboard"] --> c2["Choose effect and zone colours"] --> c3["Apply"]
+    end
+```
+
 ## Requirements
 
 - .NET 8 SDK or newer.
