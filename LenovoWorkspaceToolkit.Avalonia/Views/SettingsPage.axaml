@@ -116,6 +116,11 @@
                             <ComboBox Width="180" ItemsSource="{Binding Themes}" SelectedItem="{Binding SelectedTheme}" />
                         </controls:CardControl.ActionContent>
                     </controls:CardControl>
+                    <controls:CardControl IconSymbol="Window" Title="Blur Style" Subtitle="Crystal or Glass, for menus, popups and dialogs.">
+                        <controls:CardControl.ActionContent>
+                            <ContentControl x:Name="BlurStyleHost" Width="180" />
+                        </controls:CardControl.ActionContent>
+                    </controls:CardControl>
                     <controls:CardControl IconSymbol="Window" Title="Window Backdrop" Subtitle="The effect used for the background of the application window.">
                         <controls:CardControl.ActionContent>
                             <ComboBox Width="180" ItemsSource="{Binding Backdrops}" SelectedItem="{Binding SelectedBackdrop}" />
